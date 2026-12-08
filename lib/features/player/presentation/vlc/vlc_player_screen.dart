@@ -858,6 +858,9 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   /// Whether the viewer has opened the panel on this media, which is where
   /// every subtitle choice is made. Auto never overrides one.
   bool _viewerChoseSubtitle = false;
+  SideCarTrack? _lastSideCarBeforeSubOff;
+  int? _lastEmbeddedSubBeforeSubOff;
+  bool _subtitleToggledOff = false;
 
   /// What Auto last looked at: the track list's revision, and whether the
   /// media had begun to play. A change to either brings another look - see
@@ -1591,6 +1594,9 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     _autoPickPending = !_subtitlesOffPending && _rememberedSubtitle == null;
     _autoPickLook = null;
     _viewerChoseSubtitle = false;
+    _lastSideCarBeforeSubOff = null;
+    _lastEmbeddedSubBeforeSubOff = null;
+    _subtitleToggledOff = false;
     _subtitleToRestore = null;
     _subtitleRestoreRevision = null;
     // The audio language setting speaks for every media this screen opens, a
@@ -2531,6 +2537,109 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     _autoPickPending = false;
     if (_controller.value.activeSubtitleTrackId != null) return;
     unawaited(_sideCars.select(sources.last, from: _controller.value.position));
+  }
+
+  Future<void> _disableAllSubtitles() async {
+    await _sideCars.select(null);
+    try {
+      await _controller.disableSubtitle();
+    } on Object {
+      // Ignore when engine is not yet attached or refuses disableSubtitle.
+    }
+  }
+
+  Future<String> _enableSideCarSubtitle(SideCarTrack track) async {
+    await _sideCars.select(track, from: _controller.value.position);
+    try {
+      await _controller.disableSubtitle();
+    } on Object {
+      // Engine keeps its subtitle disabled when side-car is drawn on top.
+    }
+    return 'Subtitles: ${track.label}';
+  }
+
+  Future<String> _enableEmbeddedSubtitle(VlcTrackDescription track) async {
+    await _sideCars.select(null);
+    await _controller.setSubtitleTrack(track.id);
+    final name = track.name.trim();
+    return 'Subtitles: ${name.isNotEmpty ? name : 'On'}';
+  }
+
+  /// Toggles subtitles off and back on (restoring the previous side-car or
+  /// embedded track), or picks the best available track when none was active.
+  /// Opens the Subtitles panel when no subtitle tracks exist yet.
+  Future<String?> _toggleSubtitles() async {
+    if (_disposed) return null;
+    _subtitlesOffPending = false;
+    _viewerChoseSubtitle = true;
+    _autoPickPending = false;
+    _subtitleToRestore = null;
+
+    if (!_subtitleToggledOff) {
+      final activeSideCar = _sideCars.active;
+      if (activeSideCar != null) {
+        _lastSideCarBeforeSubOff = activeSideCar;
+        _lastEmbeddedSubBeforeSubOff = null;
+        _subtitleToggledOff = true;
+        await _disableAllSubtitles();
+        return 'Subtitles: Off';
+      }
+
+      final activeEmbedded = _controller.value.activeSubtitleTrackId;
+      if (activeEmbedded != null && activeEmbedded >= 0) {
+        _lastEmbeddedSubBeforeSubOff = activeEmbedded;
+        _lastSideCarBeforeSubOff = null;
+        _subtitleToggledOff = true;
+        await _disableAllSubtitles();
+        return 'Subtitles: Off';
+      }
+    }
+
+    _subtitleToggledOff = false;
+
+    final savedSideCar = _lastSideCarBeforeSubOff;
+    if (savedSideCar != null && _sideCars.tracks.contains(savedSideCar)) {
+      return _enableSideCarSubtitle(savedSideCar);
+    }
+
+    List<VlcTrackDescription> embedded = const <VlcTrackDescription>[];
+    try {
+      embedded = (await _subtitleTracksWithLanguages())
+          .where((track) => track.id >= 0)
+          .toList();
+    } on Object {
+      // Fall through to side-cars or panel when engine tracks are unavailable.
+    }
+
+    final savedId = _lastEmbeddedSubBeforeSubOff;
+    if (savedId != null) {
+      final match = embedded.where((t) => t.id == savedId).firstOrNull;
+      if (match != null) return _enableEmbeddedSubtitle(match);
+    }
+
+    if (_sideCars.tracks.isNotEmpty) {
+      final prefIndex = preferredSubtitleIndex([
+        for (final track in _sideCars.tracks) track.languageCode,
+      ], _read(subtitleLanguageProvider));
+      return _enableSideCarSubtitle(_sideCars.tracks[prefIndex ?? 0]);
+    }
+
+    if (embedded.isNotEmpty) {
+      final pref = languageCodeOf(_read(subtitleLanguageProvider));
+      final pick =
+          (pref != null
+              ? embedded
+                    .where((t) => languageCodeOf(t.language) == pref)
+                    .firstOrNull
+              : null) ??
+          embedded.first;
+      return _enableEmbeddedSubtitle(pick);
+    }
+
+    if (mounted) {
+      unawaited(_openPanel(PlayerPanelTab.subtitles));
+    }
+    return null;
   }
 
   /// A side-car in a format SkyStream does not read - MicroDVD, VobSub, TTML
@@ -3837,6 +3946,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     // from a row, so it stands down when the viewer picks one
     // ([_onAudioPicked]), and a panel opened for anything else leaves it be.
     _viewerChoseSubtitle = true;
+    _subtitleToggledOff = false;
     _autoPickPending = false;
     _subtitleToRestore = null;
     final isTv = _form == PlayerFormFactor.tv;
@@ -5687,6 +5797,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
               onMinimize: _miniPlayerAvailable && _pipAvailable
                   ? _enterMiniPlayer
                   : null,
+              onToggleSubtitles: _toggleSubtitles,
               onToggleFullscreen: _fullscreenAvailable
                   ? _toggleFullscreen
                   : null,
