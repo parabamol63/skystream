@@ -16,6 +16,7 @@ import 'package:skystream/l10n/generated/app_localizations.dart';
 
 import '../../../core/providers/locale_provider.dart';
 import '../../../core/router/app_router.dart';
+import '../../player/presentation/multistream_pilot_screen.dart';
 import 'cache_provider.dart';
 
 class SettingsScreen extends ConsumerWidget {
@@ -181,6 +182,19 @@ class SettingsScreen extends ConsumerWidget {
           title: l10n.player,
           subtitle: 'Default player, gestures, decoding & quality',
           onTap: () => const PlayerSettingsRoute().go(context),
+        ),
+        SettingsTile(
+          icon: Icons.grid_view_rounded,
+          title: 'Multi-Stream Grid (Pilot)',
+          isBeta: true,
+          subtitle: 'Test 2-4 streams side-by-side inside one window',
+          onTap: () {
+            Navigator.of(context, rootNavigator: true).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const MultiStreamPilotScreen(),
+              ),
+            );
+          },
         ),
         SettingsTile(
           icon: Icons.manage_accounts_rounded,

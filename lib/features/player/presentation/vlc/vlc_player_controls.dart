@@ -85,12 +85,15 @@ class VlcPlayerControls extends ConsumerStatefulWidget {
       PlayerPanelTab.subtitles,
     },
     this.onEnterPip,
+    this.onMinimize,
     this.fit = VlcVideoFit.contain,
     this.onFitChanged,
     this.onRotate,
     this.rotationHeld = false,
     this.onToggleFullscreen,
     this.isFullscreen = false,
+    this.onToggleMultiStream,
+    this.isMultiStream = false,
     this.isLive = false,
     this.liveSegment,
     this.liveDelay = Duration.zero,
@@ -146,6 +149,9 @@ class VlcPlayerControls extends ConsumerStatefulWidget {
   /// Non-null only where picture-in-picture is actually available.
   final VoidCallback? onEnterPip;
 
+  /// Minimizes playback into the in-app floating mini-player.
+  final VoidCallback? onMinimize;
+
   /// The current video fit. Owned by the screen, not here.
   ///
   /// These controls are rebuilt from scratch on every open attempt, so a fit
@@ -169,6 +175,10 @@ class VlcPlayerControls extends ConsumerStatefulWidget {
   /// Desktop only; null elsewhere, where the window is already full screen.
   final VoidCallback? onToggleFullscreen;
   final bool isFullscreen;
+
+  /// Non-null only when playing from an extension that supports live streams.
+  final VoidCallback? onToggleMultiStream;
+  final bool isMultiStream;
 
   /// Whether this is a live stream, decided by the app rather than the engine.
   final bool isLive;
@@ -1433,6 +1443,11 @@ class _VlcPlayerControlsState extends ConsumerState<VlcPlayerControls> {
       widget.onToggleFullscreen!.call();
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.keyI &&
+        (widget.onMinimize != null || widget.onEnterPip != null)) {
+      (widget.onMinimize ?? widget.onEnterPip)!.call();
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.escape &&
         widget.isFullscreen &&
         widget.onToggleFullscreen != null) {
@@ -1928,6 +1943,17 @@ class _VlcPlayerControlsState extends ConsumerState<VlcPlayerControls> {
             widget.locked!.value = true;
           },
         ),
+      if (widget.onToggleMultiStream != null)
+        PlayerIconButton(
+          icon: Icons.grid_view_rounded,
+          tooltip: 'Multi-Stream',
+          isTv: isTv,
+          highlight: widget.isMultiStream,
+          onPressed: () {
+            _chrome.poke();
+            widget.onToggleMultiStream!.call();
+          },
+        ),
       if (widget.onEnterPip != null && settings.showPip)
         PlayerIconButton(
           icon: Icons.picture_in_picture_alt_rounded,
@@ -2402,6 +2428,7 @@ class _VlcPlayerControlsState extends ConsumerState<VlcPlayerControls> {
                       title: widget.title,
                       subtitle: widget.subtitle,
                       onBack: widget.onBack,
+                      onMinimize: widget.onMinimize,
                       isTv: isTv,
                     ),
                   ),

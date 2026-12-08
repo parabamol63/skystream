@@ -11,6 +11,7 @@ import 'package:skystream/features/addons/presentation/addons_screen.dart';
 import 'package:skystream/features/addons/presentation/addon_detail_screen.dart';
 import 'package:skystream/features/addons/presentation/addon_catalog_screen.dart';
 import 'package:skystream/features/settings/presentation/settings_screen.dart';
+import 'package:skystream/features/player/presentation/vlc/in_app_pip_session.dart';
 import 'package:skystream/features/player/presentation/vlc/vlc_player_screen.dart';
 import '../../features/extensions/screens/extensions_screen.dart';
 import '../../features/nuvio/presentation/nuvio_plugins_screen.dart';
@@ -444,11 +445,71 @@ class PlayerRoute extends GoRouteData with $PlayerRoute {
 
   @override
   Widget build(BuildContext context, GoRouterState state) {
-    return VlcPlayerScreen(
-      item: $extra.item,
-      videoUrl: $extra.videoUrl,
-      episode: $extra.episode,
-      preloadedStreams: $extra.preloadedStreams,
+    final pipHost = InAppPipScope.maybeOf(context);
+    if (pipHost == null) {
+      return VlcPlayerScreen(
+        item: $extra.item,
+        videoUrl: $extra.videoUrl,
+        episode: $extra.episode,
+        preloadedStreams: $extra.preloadedStreams,
+      );
+    }
+    return _InAppPlayerRouteAnchor(pipHost: pipHost, extra: $extra);
+  }
+}
+
+class _InAppPlayerRouteAnchor extends StatefulWidget {
+  const _InAppPlayerRouteAnchor({required this.pipHost, required this.extra});
+
+  final InAppPipController pipHost;
+  final PlayerRouteExtra extra;
+
+  @override
+  State<_InAppPlayerRouteAnchor> createState() =>
+      _InAppPlayerRouteAnchorState();
+}
+
+class _InAppPlayerRouteAnchorState extends State<_InAppPlayerRouteAnchor> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.pipHost.activateFromRoute(widget.extra);
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _InAppPlayerRouteAnchor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.extra, widget.extra)) {
+      final extra = widget.extra;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        widget.pipHost.activateFromRoute(extra);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    final pipHost = widget.pipHost;
+    final extra = widget.extra;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      pipHost.notifyRouteDisposed(extra);
+    });
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        widget.pipHost.handleRouteBack();
+      },
+      child: const ColoredBox(color: Colors.black, child: SizedBox.expand()),
     );
   }
 }

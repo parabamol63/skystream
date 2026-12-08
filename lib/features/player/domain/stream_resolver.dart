@@ -130,7 +130,7 @@ final RegExp _vodMarkers = RegExp(r'/(vod|movies?|series)/');
 /// `chunklist` from Wowza), and the Xtream Codes query that asks for a channel
 /// list rather than a file.
 final RegExp _liveUrlShapes = RegExp(
-  r'/live/|/iptv/|stream\.m3u8|chunklist|(type|output)=m3u8',
+  r'/live/|/iptv/|stream\.m3u8|chunklist|(type|output)=m3u8|playlist\.ttvnw\.net/|playback\.live-video\.net/|yt_live_broadcast',
 );
 
 /// Whether this source should be treated as live.

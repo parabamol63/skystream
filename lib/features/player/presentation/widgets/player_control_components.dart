@@ -13,6 +13,7 @@ class PlayerTopBar extends StatelessWidget {
   final String title;
   final String? subtitle;
   final VoidCallback? onBack;
+  final VoidCallback? onMinimize;
   final bool isTv;
   final FocusNode? backFocusNode;
 
@@ -21,6 +22,7 @@ class PlayerTopBar extends StatelessWidget {
     required this.title,
     this.subtitle,
     this.onBack,
+    this.onMinimize,
     this.isTv = false,
     this.backFocusNode,
   });
@@ -81,6 +83,15 @@ class PlayerTopBar extends StatelessWidget {
                   ],
                 ),
               ),
+              if (onMinimize != null) ...[
+                const SizedBox(width: 8),
+                PlayerIconButton(
+                  icon: Icons.keyboard_arrow_down_rounded,
+                  tooltip: 'Mini-player',
+                  isTv: isTv,
+                  onPressed: onMinimize,
+                ),
+              ],
             ],
           ),
         ),
