@@ -86,6 +86,7 @@ class VlcPlayerControls extends ConsumerStatefulWidget {
     },
     this.onEnterPip,
     this.onMinimize,
+    this.onToggleSubtitles,
     this.fit = VlcVideoFit.contain,
     this.onFitChanged,
     this.onRotate,
@@ -151,6 +152,10 @@ class VlcPlayerControls extends ConsumerStatefulWidget {
 
   /// Minimizes playback into the in-app floating mini-player.
   final VoidCallback? onMinimize;
+
+  /// Toggles subtitles off/on via keyboard shortcut (returns a brief toast
+  /// label, or null when no label should be shown).
+  final Future<String?> Function()? onToggleSubtitles;
 
   /// The current video fit. Owned by the screen, not here.
   ///
@@ -1446,6 +1451,15 @@ class _VlcPlayerControlsState extends ConsumerState<VlcPlayerControls> {
     if (key == LogicalKeyboardKey.keyI &&
         (widget.onMinimize != null || widget.onEnterPip != null)) {
       (widget.onMinimize ?? widget.onEnterPip)!.call();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyC && widget.onToggleSubtitles != null) {
+      unawaited(
+        widget.onToggleSubtitles!.call().then((label) {
+          if (!mounted || label == null || label.isEmpty) return;
+          _showToast(label);
+        }),
+      );
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape &&
