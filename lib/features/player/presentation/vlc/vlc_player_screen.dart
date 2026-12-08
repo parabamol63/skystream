@@ -682,6 +682,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   /// Whether the live multi-stream split pane is currently open.
   bool _multiStreamActive = false;
   bool _focusSecondaryPane = false;
+  int _multiStreamExtraCount = 1;
   bool _primaryMutedByMultiStream = false;
   int _primaryVolumeBeforeMute = 100;
   final GlobalKey _primaryPlayerStackKey = GlobalKey();
@@ -726,13 +727,23 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     setState(() => _focusSecondaryPane = !_focusSecondaryPane);
   }
 
+  void _setSecondaryPaneFocused(bool focused) {
+    if (!mounted || !_multiStreamActive || _focusSecondaryPane == focused) {
+      return;
+    }
+    setState(() => _focusSecondaryPane = focused);
+  }
+
   void _toggleMultiStream() {
     if (!mounted) return;
     if (_multiStreamActive) {
       _exitMultiStream();
       return;
     }
-    setState(() => _multiStreamActive = true);
+    setState(() {
+      _multiStreamExtraCount = 1;
+      _multiStreamActive = true;
+    });
   }
 
   void _exitMultiStream() {
@@ -743,6 +754,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     setState(() {
       _multiStreamActive = false;
       _focusSecondaryPane = false;
+      _multiStreamExtraCount = 1;
     });
   }
 
@@ -5880,6 +5892,11 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
             onSetPrimaryMuted: _setPrimaryMuted,
             isPaneFocused: _focusSecondaryPane,
             onTogglePaneFocus: _toggleSecondaryPaneFocus,
+            onSetPaneFocused: _setSecondaryPaneFocused,
+            onSlotCountChanged: (count) {
+              if (!mounted || count == _multiStreamExtraCount) return;
+              setState(() => _multiStreamExtraCount = count);
+            },
             onExitMultiStream: _exitMultiStream,
           )
         : null;
@@ -5905,18 +5922,18 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
           builder: (context, constraints) {
             final split =
                 _multiStreamActive && !compactPip && !_focusSecondaryPane;
-            final halfWidth = constraints.maxWidth / 2;
+            final multiGrid = MultiStreamGrid.compute(
+              constraints.biggest,
+              1 + _multiStreamExtraCount,
+            );
             return Stack(
               fit: StackFit.expand,
               children: [
                 if (_multiStreamActive && _focusSecondaryPane && !compactPip)
                   Offstage(offstage: true, child: primaryStack)
                 else if (split)
-                  Positioned(
-                    left: 0,
-                    top: 0,
-                    bottom: 0,
-                    width: halfWidth,
+                  Positioned.fromRect(
+                    rect: multiGrid.cells[0],
                     child: primaryStack,
                   )
                 else
@@ -5924,16 +5941,8 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
                 if (multiStreamPane != null)
                   if (compactPip)
                     Offstage(offstage: true, child: multiStreamPane)
-                  else if (_focusSecondaryPane)
-                    Positioned.fill(child: multiStreamPane)
                   else
-                    Positioned(
-                      left: halfWidth,
-                      top: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: multiStreamPane,
-                    ),
+                    Positioned.fill(child: multiStreamPane),
               ],
             );
           },

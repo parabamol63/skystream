@@ -413,4 +413,83 @@ void main() {
     },
     variant: texturePlatform,
   );
+
+  testWidgets(
+    'Multi-Stream grid scales dynamically from 2x1 to 2x2, 3x2, and 3x3 up to 9 streams',
+    (WidgetTester tester) async {
+      const viewport = Size(1280, 720);
+
+      final two = MultiStreamGrid.compute(viewport, 2);
+      expect(two.columns, 2);
+      expect(two.rows, 1);
+      expect(two.cells.length, 2);
+
+      final four = MultiStreamGrid.compute(viewport, 4);
+      expect(four.columns, 2);
+      expect(four.rows, 2);
+      expect(four.cells.length, 4);
+
+      final six = MultiStreamGrid.compute(viewport, 6);
+      expect(six.columns, 3);
+      expect(six.rows, 2);
+      expect(six.cells.length, 6);
+
+      final nine = MultiStreamGrid.compute(viewport, 9);
+      expect(nine.columns, 3);
+      expect(nine.rows, 3);
+      expect(nine.cells.length, 9);
+
+      // Verify adding streams up to 9 (1 main + 8 extra) keeps primary alive.
+      await pumpPlayer(
+        tester,
+        isTv: false,
+        item: MultimediaItem(
+          title: 'Madrid vs Barcelona',
+          url: 'https://example.com/football',
+          posterUrl: '',
+          contentType: MultimediaContentType.livestream,
+          provider: 'ext.live',
+        ),
+        videoUrl: 'https://example.com/football',
+        preloadedStreams: <StreamResult>[
+          StreamResult(
+            url: 'https://example.com/football.m3u8',
+            source: 'Live',
+            providerName: 'ext.live',
+          ),
+        ],
+        overrides: [
+          extensionManagerProvider.overrideWith(
+            () => _FakeExtensionManager([liveProvider]),
+          ),
+        ],
+      );
+
+      await sendEvent(tester, snapshot(position: 1000));
+      await settle(tester);
+
+      await tester.tap(find.byTooltip('Multi-Stream'));
+      await settle(tester);
+
+      // Select channel in slot 1 so the floating Add Stream bar renders.
+      await tester.tap(find.text('Madrid vs Barcelona').last);
+      await settle(tester);
+      expect(find.byTooltip('Reload Stream'), findsOneWidget);
+
+      // Add 7 more extra slots (total 9 streams = 3x3 grid); Add Stream hides at cap.
+      for (var extra = 2; extra <= 8; extra++) {
+        final addBtn = find.text('Add Stream');
+        expect(addBtn, findsOneWidget);
+        await tester.tap(addBtn);
+        await settle(tester);
+
+        await tester.tap(find.text('Madrid vs Barcelona').last);
+        await settle(tester);
+      }
+      expect(find.text('Add Stream'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: texturePlatform,
+  );
 }
