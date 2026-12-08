@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vlc_player/vlc_player.dart';
 import 'package:skystream/core/domain/entity/multimedia_item.dart';
 import 'package:skystream/core/extensions/base_provider.dart';
 import 'package:skystream/core/extensions/extension_manager.dart';
@@ -439,10 +440,12 @@ void main() {
       expect(nine.rows, 3);
       expect(nine.cells.length, 9);
 
-      // Verify adding streams up to 9 (1 main + 8 extra) keeps primary alive.
+      // Verify adding streams up to 9 (1 main + 8 extra) keeps primary alive
+      // and lays out 2x1 -> 2x2 -> 3x2 -> 3x3 cells cleanly.
       await pumpPlayer(
         tester,
         isTv: false,
+        panelPhysicalSize: viewport,
         item: MultimediaItem(
           title: 'Madrid vs Barcelona',
           url: 'https://example.com/football',
@@ -468,15 +471,32 @@ void main() {
       await sendEvent(tester, snapshot(position: 1000));
       await settle(tester);
 
+      final primaryPlayer = tester.state(find.byType(VlcPlayer));
+
       await tester.tap(find.byTooltip('Multi-Stream'));
       await settle(tester);
 
-      // Select channel in slot 1 so the floating Add Stream bar renders.
+      // Select channel in slot 1 -> 2 streams (2x1).
       await tester.tap(find.text('Madrid vs Barcelona').last);
       await settle(tester);
-      expect(find.byTooltip('Reload Stream'), findsOneWidget);
 
-      // Add 7 more extra slots (total 9 streams = 3x3 grid); Add Stream hides at cap.
+      expect(find.byType(VlcPlayer), findsNWidgets(2));
+      expect(tester.state(find.byType(VlcPlayer).first), same(primaryPlayer));
+      final twoRect = tester.getRect(find.byType(VlcPlayer).first);
+      expect(twoRect.width, closeTo(640, 0.5));
+      expect(twoRect.height, closeTo(720, 0.5));
+
+      // Slot control bar sits along the bottom edge, while toolbar sits top-right.
+      expect(
+        tester.getCenter(find.byTooltip('Reload Stream')).dy,
+        greaterThan(600),
+      );
+      expect(
+        tester.getCenter(find.byTooltip('Exit Multi-Stream')).dy,
+        lessThan(80),
+      );
+
+      // Add extra slots 2..8 -> 2x2 (4 streams), 3x2 (6 streams), 3x3 (9 streams).
       for (var extra = 2; extra <= 8; extra++) {
         final addBtn = find.text('Add Stream');
         expect(addBtn, findsOneWidget);
@@ -485,6 +505,24 @@ void main() {
 
         await tester.tap(find.text('Madrid vs Barcelona').last);
         await settle(tester);
+
+        final total = 1 + extra;
+        expect(find.byType(VlcPlayer), findsNWidgets(total));
+        expect(tester.state(find.byType(VlcPlayer).first), same(primaryPlayer));
+        final primaryRect = tester.getRect(find.byType(VlcPlayer).first);
+        if (total == 4) {
+          // 2x2 grid
+          expect(primaryRect.width, closeTo(640, 0.5));
+          expect(primaryRect.height, closeTo(360, 0.5));
+        } else if (total == 6) {
+          // 3x2 grid
+          expect(primaryRect.width, closeTo(1280 / 3, 0.5));
+          expect(primaryRect.height, closeTo(360, 0.5));
+        } else if (total == 9) {
+          // 3x3 grid
+          expect(primaryRect.width, closeTo(1280 / 3, 0.5));
+          expect(primaryRect.height, closeTo(240, 0.5));
+        }
       }
       expect(find.text('Add Stream'), findsNothing);
 
