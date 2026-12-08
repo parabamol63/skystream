@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:vlc_player/vlc_player.dart';
@@ -8,24 +9,81 @@ import 'package:vlc_player/vlc_player.dart';
 import '../../../../core/domain/entity/multimedia_item.dart';
 import '../../../../core/extensions/base_provider.dart';
 import '../../../../core/extensions/extension_manager.dart';
+import '../../../../core/network/http_defaults.dart';
 import '../../../../core/services/local_proxy_service.dart';
 import '../../../../core/utils/app_utils.dart';
 import '../../domain/clear_key.dart';
-import '../../domain/media_options.dart' show kLiveCachingMs, kLiveDelayMs;
+import '../../domain/media_options.dart'
+    show kLiveCachingMs, kLiveDelayMs, playerInstanceOptions;
 import '../../domain/stream_resolver.dart';
 import '../player_debug_flags.dart';
 import 'chrome_visibility_controller.dart';
 
-/// Maximum number of additional live slots shown alongside the main player.
-const int _kMaxExtraSlots = 3;
+/// Maximum number of additional live slots shown alongside the main player
+/// (1 main + 8 extra = up to 9 streams in a 3x3 grid).
+const int _kMaxExtraSlots = 8;
 
-/// Media options applied to secondary live slots to cap bandwidth/decoding
-/// overhead while keeping live buffering smooth.
-const List<String> _kSecondaryLiveMediaOptions = <String>[
-  ':network-caching=$kLiveCachingMs',
-  ':adaptive-livedelay=$kLiveDelayMs',
-  ':adaptive-maxheight=720',
-];
+/// Computes symmetric grid cell rectangles for [totalStreams] (2 to 9).
+/// Cell 0 belongs to the primary player; cells 1..N hold extra live slots.
+class MultiStreamGrid {
+  const MultiStreamGrid({
+    required this.columns,
+    required this.rows,
+    required this.cells,
+  });
+
+  final int columns;
+  final int rows;
+  final List<Rect> cells;
+
+  static MultiStreamGrid compute(Size viewport, int totalStreams) {
+    final count = totalStreams.clamp(2, 1 + _kMaxExtraSlots);
+    final portrait = viewport.height > viewport.width;
+    final int cols;
+    final int rows;
+    if (count == 2) {
+      cols = portrait ? 1 : 2;
+      rows = portrait ? 2 : 1;
+    } else if (count <= 4) {
+      cols = 2;
+      rows = 2;
+    } else if (count <= 6) {
+      cols = portrait ? 2 : 3;
+      rows = portrait ? 3 : 2;
+    } else {
+      cols = 3;
+      rows = 3;
+    }
+
+    final cellW = viewport.width / cols;
+    final cellH = viewport.height / rows;
+    final cells = List<Rect>.generate(count, (i) {
+      final col = i % cols;
+      final row = i ~/ cols;
+      return Rect.fromLTWH(col * cellW, row * cellH, cellW, cellH);
+    }, growable: false);
+    return MultiStreamGrid(columns: cols, rows: rows, cells: cells);
+  }
+}
+
+/// Adaptive resolution cap for secondary live streams based on total streams
+/// active so CPU software decoding and network bandwidth stay smooth.
+int _secondaryAdaptiveHeight(int totalStreams) {
+  if (totalStreams >= 5) return 360;
+  if (totalStreams >= 4) return 480;
+  return 720;
+}
+
+/// Media options applied to secondary live slots.
+List<String> _secondaryLiveMediaOptions({required int totalStreams}) {
+  final maxHeight = _secondaryAdaptiveHeight(totalStreams);
+  final caching = totalStreams >= 4 ? 3000 : kLiveCachingMs;
+  return <String>[
+    ':network-caching=$caching',
+    ':adaptive-livedelay=$kLiveDelayMs',
+    ':adaptive-maxheight=$maxHeight',
+  ];
+}
 
 /// Side pane displayed inside [VlcPlayerScreen] when multi-stream mode is active
 /// on a live-streaming extension.
@@ -45,6 +103,8 @@ class LiveMultistreamPane extends ConsumerStatefulWidget {
     this.onSetPrimaryMuted,
     this.isPaneFocused = false,
     this.onTogglePaneFocus,
+    this.onSetPaneFocused,
+    this.onSlotCountChanged,
     super.key,
   });
 
@@ -80,6 +140,13 @@ class LiveMultistreamPane extends ConsumerStatefulWidget {
   /// Toggles expanding/restoring the secondary pane across the full player.
   final VoidCallback? onTogglePaneFocus;
 
+  /// Explicitly sets whether the primary player should be hidden/paused behind
+  /// a focused secondary slot.
+  final ValueChanged<bool>? onSetPaneFocused;
+
+  /// Notifies the host whenever extra slot count changes (for grid sizing).
+  final ValueChanged<int>? onSlotCountChanged;
+
   @override
   ConsumerState<LiveMultistreamPane> createState() =>
       _LiveMultistreamPaneState();
@@ -91,6 +158,7 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
       widget.homeCache ?? <String, Map<String, List<MultimediaItem>>>{};
   int _nextSlotId = 1;
   int? _expandedSlotId;
+  int? _hoveredSlotId;
 
   @override
   void initState() {
@@ -143,6 +211,8 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
         ),
       );
     });
+    if (widget.isPaneFocused) widget.onSetPaneFocused?.call(false);
+    widget.onSlotCountChanged?.call(_slots.length);
   }
 
   void _removeSlot(int index) {
@@ -154,11 +224,16 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
     final removed = _slots.removeAt(index);
     if (_expandedSlotId == removed.id) {
       _expandedSlotId = null;
+      if (widget.isPaneFocused) widget.onSetPaneFocused?.call(false);
+    }
+    if (_hoveredSlotId == removed.id) {
+      _hoveredSlotId = null;
     }
     if (!removed.muted && _slots.every((s) => s.muted)) {
       widget.onSetPrimaryMuted?.call(false);
     }
     setState(() {});
+    widget.onSlotCountChanged?.call(_slots.length);
     removed.dispose();
   }
 
@@ -168,9 +243,11 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
       widget.onTogglePaneFocus!.call();
       return;
     }
+    final expanding = _expandedSlotId != slotId;
     setState(() {
-      _expandedSlotId = _expandedSlotId == slotId ? null : slotId;
+      _expandedSlotId = expanding ? slotId : null;
     });
+    widget.onSetPaneFocused?.call(expanding);
   }
 
   void _handleSoloAudio(int slotId, bool unmute) {
@@ -238,68 +315,98 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
     final expandedIndex = _expandedSlotId == null
         ? -1
         : _slots.indexWhere((s) => s.id == _expandedSlotId);
-    final visibleSlots = expandedIndex >= 0
-        ? <_LiveSlot>[_slots[expandedIndex]]
-        : _slots;
+    final hasExpandedSlot = expandedIndex >= 0;
+    final fullPaneMode =
+        hasExpandedSlot || (widget.isPaneFocused && _slots.length == 1);
 
-    final paneContent = DecoratedBox(
-      decoration: BoxDecoration(
-        color: Colors.black,
-        border: widget.isPaneFocused
-            ? null
-            : const Border(left: BorderSide(color: Colors.white12, width: 1)),
-      ),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          Column(
-            children: [
-              for (int i = 0; i < visibleSlots.length; i++) ...[
-                if (i > 0) const Divider(height: 1, color: Colors.white12),
-                Expanded(
-                  child: _LiveSlotView(
-                    key: ValueKey<int>(visibleSlots[i].id),
-                    slot: visibleSlots[i],
-                    providers: providers,
-                    homeCache: _homeCache,
-                    chrome: widget.chrome,
-                    canExpand: _slots.length > 1 || widget.onTogglePaneFocus != null,
-                    isExpanded: _slots.length == 1
-                        ? widget.isPaneFocused
-                        : _expandedSlotId == visibleSlots[i].id,
-                    onToggleExpand: () =>
-                        _toggleExpandSlot(visibleSlots[i].id),
-                    onSoloAudio: (unmute) =>
-                        _handleSoloAudio(visibleSlots[i].id, unmute),
-                    onChanged: () {
-                      if (mounted) setState(() {});
-                    },
-                    onClose: () => _removeSlot(
-                      _slots.indexWhere((s) => s.id == visibleSlots[i].id),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewport = constraints.biggest;
+        final grid = MultiStreamGrid.compute(viewport, 1 + _slots.length);
+
+        final content = Stack(
+          fit: StackFit.expand,
+          children: [
+            if (fullPaneMode) const ColoredBox(color: Colors.black),
+            for (int i = 0; i < _slots.length; i++) ...[
+              () {
+                final slot = _slots[i];
+                final isThisExpanded =
+                    hasExpandedSlot ? i == expandedIndex : widget.isPaneFocused;
+                final hidden = fullPaneMode && !isThisExpanded;
+                final rect = fullPaneMode
+                    ? (Offset.zero & viewport)
+                    : grid.cells[i + 1];
+                return Positioned.fromRect(
+                  key: ValueKey<String>('slot_pos_${slot.id}'),
+                  rect: rect,
+                  child: Offstage(
+                    offstage: hidden,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Colors.black,
+                        border: fullPaneMode
+                            ? null
+                            : Border.all(color: Colors.white12, width: 0.75),
+                      ),
+                      child: MouseRegion(
+                        onEnter: (_) {
+                          if (_hoveredSlotId != slot.id && mounted) {
+                            setState(() => _hoveredSlotId = slot.id);
+                          }
+                        },
+                        onExit: (_) {
+                          if (_hoveredSlotId == slot.id && mounted) {
+                            setState(() => _hoveredSlotId = null);
+                          }
+                        },
+                        child: _LiveSlotView(
+                          key: ValueKey<int>(slot.id),
+                          slot: slot,
+                          totalStreams: 1 + _slots.length,
+                          providers: providers,
+                          homeCache: _homeCache,
+                          chrome: widget.chrome,
+                          showBarOnChrome:
+                              _hoveredSlotId == null || _hoveredSlotId == slot.id,
+                          canExpand:
+                              _slots.length > 1 || widget.onTogglePaneFocus != null,
+                          isExpanded: _slots.length == 1
+                              ? widget.isPaneFocused
+                              : _expandedSlotId == slot.id,
+                          onToggleExpand: () => _toggleExpandSlot(slot.id),
+                          onSoloAudio: (unmute) =>
+                              _handleSoloAudio(slot.id, unmute),
+                          onChanged: () {
+                            if (mounted) setState(() {});
+                          },
+                          onClose: () => _removeSlot(
+                            _slots.indexWhere((s) => s.id == slot.id),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ],
+                );
+              }(),
             ],
-          ),
-          // Floating bottom bar aligned with PlayerBottomBar on the left;
-          // auto-hides with the shared player chrome during playback.
-          if (!_anyInteractiveOverlayOpen)
-            Positioned(
-              left: 12,
-              right: 12,
-              bottom: 16,
-              child: _buildFloatingFooter(),
-            ),
-        ],
-      ),
-    );
+            // Multi-stream action bar anchored top-right cleanly away from
+            // broadcast scoreboards (top-left) and per-slot bottom controls.
+            if (!_anyInteractiveOverlayOpen)
+              Positioned(
+                top: 10,
+                right: 12,
+                child: _buildFloatingFooter(),
+              ),
+          ],
+        );
 
-    if (widget.chrome == null) return paneContent;
-
-    return MouseRegion(
-      onHover: (_) => widget.chrome?.poke(),
-      child: paneContent,
+        if (widget.chrome == null) return content;
+        return MouseRegion(
+          onHover: (_) => widget.chrome?.poke(),
+          child: content,
+        );
+      },
     );
   }
 
@@ -362,15 +469,11 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
                   style: TextStyle(fontSize: 12),
                 ),
               ),
-            if (_slots.length > 1 && widget.onTogglePaneFocus != null)
+            if (_expandedSlotId != null)
               IconButton(
-                tooltip: widget.isPaneFocused
-                    ? 'Show Main Player'
-                    : 'Focus Right Pane',
-                icon: Icon(
-                  widget.isPaneFocused
-                      ? Icons.close_fullscreen_rounded
-                      : Icons.open_in_full_rounded,
+                tooltip: 'Show Grid',
+                icon: const Icon(
+                  Icons.close_fullscreen_rounded,
                   color: Colors.white70,
                   size: 18,
                 ),
@@ -378,7 +481,7 @@ class _LiveMultistreamPaneState extends ConsumerState<LiveMultistreamPane> {
                 padding: EdgeInsets.zero,
                 onPressed: () {
                   widget.chrome?.poke();
-                  widget.onTogglePaneFocus!.call();
+                  _toggleExpandSlot(_expandedSlotId!);
                 },
               ),
             IconButton(
@@ -414,6 +517,8 @@ class _LiveSlot {
   VlcPlayerController? controller;
   VoidCallback? _controllerErrorListener;
   String? streamUrl;
+  Uri? resolvedUri;
+  Map<String, String> resolvedHeaders = const <String, String>{};
   String? title;
   bool muted = true;
   bool pausedByPip = false;
@@ -448,9 +553,11 @@ class _LiveSlot {
 class _LiveSlotView extends ConsumerStatefulWidget {
   const _LiveSlotView({
     required this.slot,
+    required this.totalStreams,
     required this.providers,
     required this.homeCache,
     required this.chrome,
+    this.showBarOnChrome = true,
     required this.canExpand,
     required this.isExpanded,
     required this.onToggleExpand,
@@ -461,9 +568,11 @@ class _LiveSlotView extends ConsumerStatefulWidget {
   });
 
   final _LiveSlot slot;
+  final int totalStreams;
   final List<SkyStreamProvider> providers;
   final Map<String, Map<String, List<MultimediaItem>>> homeCache;
   final ChromeVisibilityController? chrome;
+  final bool showBarOnChrome;
   final bool canExpand;
   final bool isExpanded;
   final VoidCallback onToggleExpand;
@@ -1056,19 +1165,31 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
     final slot = widget.slot;
     slot.disposeController();
     slot.streamUrl = displayUrl;
+    slot.resolvedUri = uri;
+    slot.resolvedHeaders = headers;
     slot.title = title;
     slot.pickingChannel = false;
     slot.pendingEpisodes = null;
     slot.pausedByPip = false;
 
+    final totalStreams = widget.totalStreams;
     final next = VlcPlayerController(
       mediaSource: VlcMediaSource(
         uri: uri,
         httpHeaders: headers,
-        mediaOptions: _kSecondaryLiveMediaOptions,
+        mediaOptions: _secondaryLiveMediaOptions(totalStreams: totalStreams),
         isLive: true,
       ),
       autoPlay: true,
+      config: VlcPlayerConfig(
+        network: VlcNetworkConfig(
+          networkCaching: totalStreams >= 4 ? 3000 : kLiveCachingMs,
+          userAgent: kDefaultBrowserUserAgent,
+          adaptiveLogic: VlcAdaptiveLogic.predictive,
+          adaptiveMaxHeight: _secondaryAdaptiveHeight(totalStreams),
+        ),
+      ),
+      options: playerInstanceOptions(defaultTargetPlatform),
     );
 
     var failedOver = false;
@@ -1174,6 +1295,29 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
       await controller.play();
     }
     if (mounted) setState(() {});
+  }
+
+  Future<void> _reloadStream() async {
+    final slot = widget.slot;
+    final uri = slot.resolvedUri;
+    if (uri == null || !mounted) return;
+    widget.chrome?.poke();
+    setState(() {
+      slot.errorMessage = null;
+      slot.loadingStream = true;
+    });
+    final gen = ++_loadGeneration;
+    await _openResolvedUri(
+      uri: uri,
+      headers: slot.resolvedHeaders,
+      displayUrl: slot.streamUrl ?? uri.toString(),
+      title: slot.title ?? 'Live',
+      gen: gen,
+    );
+    if (mounted && gen == _loadGeneration) {
+      setState(() => slot.loadingStream = false);
+      widget.onChanged();
+    }
   }
 
   void _openPicker() {
@@ -1387,6 +1531,11 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                   icon: Icons.skip_next_rounded,
                   onPressed: _switchToNextCandidate,
                 ),
+              _SlotIconButton(
+                tooltip: 'Reload Stream',
+                icon: Icons.refresh_rounded,
+                onPressed: _reloadStream,
+              ),
               if (widget.canExpand)
                 _SlotIconButton(
                   tooltip: widget.isExpanded ? 'Restore Split' : 'Expand Slot',
@@ -1489,21 +1638,24 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
             ),
           ),
         Positioned(
-          top: 16,
-          left: 12,
-          right: 12,
+          bottom: 8,
+          left: 8,
+          right: 8,
           child: (chrome == null || alwaysShowTopBar)
               ? buildTopBar()
               : ValueListenableBuilder<bool>(
                   valueListenable: chrome,
-                  builder: (context, visible, _) => IgnorePointer(
-                    ignoring: !visible,
-                    child: AnimatedOpacity(
-                      opacity: visible ? 1 : 0,
-                      duration: const Duration(milliseconds: 220),
-                      child: buildTopBar(),
-                    ),
-                  ),
+                  builder: (context, visible, _) {
+                    final show = visible && widget.showBarOnChrome;
+                    return IgnorePointer(
+                      ignoring: !show,
+                      child: AnimatedOpacity(
+                        opacity: show ? 1 : 0,
+                        duration: const Duration(milliseconds: 220),
+                        child: buildTopBar(),
+                      ),
+                    );
+                  },
                 ),
         ),
       ],
@@ -1532,7 +1684,7 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
       children: [
         // Top extension + search bar
         Container(
-          padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+          padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
           color: const Color(0xFF141414),
           child: Row(
             children: [
@@ -1542,8 +1694,9 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                     child: DropdownButton<String>(
                       value: provider?.packageName,
                       isExpanded: true,
+                      isDense: true,
                       dropdownColor: const Color(0xFF222222),
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                       items: [
                         for (final p in widget.providers)
                           DropdownMenuItem<String>(
@@ -1575,10 +1728,10 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                   ),
                 ),
               if (provider != null && provider.hasSearch) ...[
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 SizedBox(
-                  width: 150,
-                  height: 30,
+                  width: 110,
+                  height: 28,
                   child: TextField(
                     controller: _searchController,
                     style: const TextStyle(color: Colors.white, fontSize: 12),
@@ -1586,7 +1739,7 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                       hintText: 'Search...',
                       hintStyle: const TextStyle(
                         color: Colors.white38,
-                        fontSize: 12,
+                        fontSize: 11,
                       ),
                       filled: true,
                       fillColor: Colors.black45,
@@ -1622,9 +1775,9 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                 icon: const Icon(
                   Icons.refresh_rounded,
                   color: Colors.white70,
-                  size: 18,
+                  size: 17,
                 ),
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
                 padding: EdgeInsets.zero,
                 onPressed: () => _loadHomeForSelected(forceRefresh: true),
               ),
@@ -1633,9 +1786,9 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                 icon: const Icon(
                   Icons.link_rounded,
                   color: Colors.white70,
-                  size: 18,
+                  size: 17,
                 ),
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
                 padding: EdgeInsets.zero,
                 onPressed: _promptDirectUrl,
               ),
@@ -1645,9 +1798,9 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                   icon: const Icon(
                     Icons.videocam_rounded,
                     color: Colors.white70,
-                    size: 18,
+                    size: 17,
                   ),
-                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
                   padding: EdgeInsets.zero,
                   onPressed: () {
                     setState(() => widget.slot.pickingChannel = false);
@@ -1659,93 +1812,117 @@ class _LiveSlotViewState extends ConsumerState<_LiveSlotView> {
                 icon: const Icon(
                   Icons.close_rounded,
                   color: Colors.white70,
-                  size: 18,
+                  size: 17,
                 ),
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
                 padding: EdgeInsets.zero,
                 onPressed: widget.onClose,
               ),
             ],
           ),
         ),
-        // Category chips (e.g., Football, Cricket, Live Events)
-        if (categories.isNotEmpty && _searchResults == null)
-          SizedBox(
-            height: 40,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              children: [
-                _CategoryChip(
-                  label: 'All',
-                  selected: _selectedCategory == null,
-                  onTap: () => setState(() => _selectedCategory = null),
-                ),
-                for (final category in categories)
-                  _CategoryChip(
-                    label: category,
-                    selected: _selectedCategory == category,
-                    onTap: () => setState(() => _selectedCategory = category),
-                  ),
-              ],
-            ),
-          ),
-        // Channel list / grid
+        // Categories + channel grid scroll together cleanly inside 3x2/3x3 tiles.
         Expanded(
-          child: _loadingCategories || _searching
-              ? const Center(child: CircularProgressIndicator(strokeWidth: 2.5))
-              : _categoryError != null && visibleItems.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
+          child: CustomScrollView(
+            slivers: [
+              if (categories.isNotEmpty && _searchResults == null)
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 34,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
                       children: [
-                        Text(
-                          _categoryError!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: Colors.white60,
-                            fontSize: 12,
+                        _CategoryChip(
+                          label: 'All',
+                          selected: _selectedCategory == null,
+                          onTap: () =>
+                              setState(() => _selectedCategory = null),
+                        ),
+                        for (final category in categories)
+                          _CategoryChip(
+                            label: category,
+                            selected: _selectedCategory == category,
+                            onTap: () =>
+                                setState(() => _selectedCategory = category),
                           ),
-                        ),
-                        const SizedBox(height: 10),
-                        OutlinedButton.icon(
-                          onPressed: () =>
-                              _loadHomeForSelected(forceRefresh: true),
-                          icon: const Icon(Icons.refresh_rounded, size: 16),
-                          label: const Text('Retry'),
-                        ),
                       ],
                     ),
                   ),
-                )
-              : visibleItems.isEmpty
-              ? const Center(
-                  child: Text(
-                    'No channels in this category.',
-                    style: TextStyle(color: Colors.white60, fontSize: 12),
-                  ),
-                )
-              : GridView.builder(
-                  padding: const EdgeInsets.all(8),
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 190,
-                    mainAxisSpacing: 8,
-                    crossAxisSpacing: 8,
-                    childAspectRatio: 1.45,
-                  ),
-                  itemCount: visibleItems.length,
-                  itemBuilder: (context, index) {
-                    final item = visibleItems[index];
-                    return _ChannelTile(
-                      item: item,
-                      onTap: provider == null
-                          ? null
-                          : () => _playItem(provider, item),
-                    );
-                  },
                 ),
+              if (_loadingCategories || _searching)
+                const SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: CircularProgressIndicator(strokeWidth: 2.5),
+                  ),
+                )
+              else if (_categoryError != null && visibleItems.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _categoryError!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white60,
+                              fontSize: 12,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                _loadHomeForSelected(forceRefresh: true),
+                            icon: const Icon(Icons.refresh_rounded, size: 16),
+                            label: const Text('Retry'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else if (visibleItems.isEmpty)
+                const SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Text(
+                      'No channels in this category.',
+                      style: TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.all(6),
+                  sliver: SliverGrid(
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                          maxCrossAxisExtent: 170,
+                          mainAxisSpacing: 6,
+                          crossAxisSpacing: 6,
+                          childAspectRatio: 1.75,
+                        ),
+                    delegate: SliverChildBuilderDelegate((context, index) {
+                      final item = visibleItems[index];
+                      return _ChannelTile(
+                        item: item,
+                        onTap: provider == null
+                            ? null
+                            : () => _playItem(provider, item),
+                      );
+                    }, childCount: visibleItems.length),
+                  ),
+                ),
+            ],
+          ),
         ),
       ],
     );
