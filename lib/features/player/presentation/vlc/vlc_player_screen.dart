@@ -19,6 +19,8 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../../../core/addons/models/addon_meta.dart' show kAddonItemSource;
 import '../../../../core/domain/entity/multimedia_item.dart';
+import '../../../../core/extensions/base_provider.dart'
+    show ProviderType, SkyStreamProvider;
 import '../../../../core/network/clearance/clearance.dart';
 import '../../../../core/network/dio_client_provider.dart';
 import '../../../../core/network/http_defaults.dart';
@@ -80,6 +82,8 @@ import 'side_car_fetch.dart';
 import 'side_car_subtitle_view.dart';
 import 'source_check_provider.dart';
 import 'torrent_file_sheet.dart';
+import 'live_multistream_pane.dart';
+import 'in_app_pip_session.dart';
 import 'vlc_player_controls.dart';
 
 /// Playback on the VLC engine.
@@ -93,6 +97,7 @@ class VlcPlayerScreen extends ConsumerStatefulWidget {
     required this.videoUrl,
     this.episode,
     this.preloadedStreams,
+    this.inAppSessionId,
     super.key,
   });
 
@@ -106,6 +111,10 @@ class VlcPlayerScreen extends ConsumerStatefulWidget {
   /// Sources already aggregated by a source sheet. When present, no plugin
   /// call is made.
   final List<StreamResult>? preloadedStreams;
+
+  /// Non-null when hosted by [InAppPipHost] so minimizing to the corner
+  /// mini-player preserves this State and native VLC engine.
+  final int? inAppSessionId;
 
   @override
   ConsumerState<VlcPlayerScreen> createState() => _VlcPlayerScreenState();
@@ -648,6 +657,14 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   /// and nothing else.
   bool _inPip = false;
 
+  /// In-app mini-player mode owned by [InAppPipHost].
+  bool _inMiniPlayer = false;
+  bool _controllerReady = false;
+  InAppPipController? _pipHost;
+  InAppPipBridge? _pipBridge;
+  final ValueNotifier<MiniPlayerSnapshot> _miniSnapshot =
+      ValueNotifier<MiniPlayerSnapshot>(const MiniPlayerSnapshot());
+
   /// Mirrors the engine's playing flag so the PiP window's middle button can be
   /// re-sent only when it actually flips.
   bool _wasPlaying = false;
@@ -661,6 +678,73 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   /// Decided from the item and URL at open time rather than from the engine,
   /// because it governs buffering and what end-of-media means.
   bool _isLive = false;
+
+  /// Whether the live multi-stream split pane is currently open.
+  bool _multiStreamActive = false;
+  bool _focusSecondaryPane = false;
+  bool _primaryMutedByMultiStream = false;
+  int _primaryVolumeBeforeMute = 100;
+  final GlobalKey _primaryPlayerStackKey = GlobalKey();
+  final GlobalKey _multiStreamPaneKey = GlobalKey();
+  final Map<String, Map<String, List<MultimediaItem>>> _liveHomeCache =
+      <String, Map<String, List<MultimediaItem>>>{};
+
+  SkyStreamProvider? get _liveExtension {
+    final provider = pluginFor(_read, widget.item, widget.videoUrl);
+    if (provider == null ||
+        !provider.supportedTypes.contains(ProviderType.livestream)) {
+      return null;
+    }
+    // Mixed extensions (movies + live) only expose multi-stream on live feeds.
+    if (provider.supportedTypes.length > 1 && !_isLive) {
+      return null;
+    }
+    return provider;
+  }
+
+  void _setPrimaryMuted(bool mute) {
+    if (_disposed || !_controller.isAttached) return;
+    if (mute) {
+      if (!_primaryMutedByMultiStream) {
+        final current = _controller.value.volume;
+        if (current > 0) _primaryVolumeBeforeMute = current;
+      }
+      _primaryMutedByMultiStream = true;
+      unawaited(_controller.setVolume(0).catchError((Object _) {}));
+    } else {
+      _primaryMutedByMultiStream = false;
+      final restore = _primaryVolumeBeforeMute > 0
+          ? _primaryVolumeBeforeMute
+          : 100;
+      unawaited(_controller.setVolume(restore).catchError((Object _) {}));
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _toggleSecondaryPaneFocus() {
+    if (!mounted || !_multiStreamActive) return;
+    setState(() => _focusSecondaryPane = !_focusSecondaryPane);
+  }
+
+  void _toggleMultiStream() {
+    if (!mounted) return;
+    if (_multiStreamActive) {
+      _exitMultiStream();
+      return;
+    }
+    setState(() => _multiStreamActive = true);
+  }
+
+  void _exitMultiStream() {
+    if (!mounted || !_multiStreamActive) return;
+    if (_primaryMutedByMultiStream) {
+      _setPrimaryMuted(false);
+    }
+    setState(() {
+      _multiStreamActive = false;
+      _focusSecondaryPane = false;
+    });
+  }
 
   /// A livestream has no position worth sampling, so it is written to history
   /// once per session rather than on every tick.
@@ -936,6 +1020,12 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     _leaveOnTop = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _disposed) return;
+      final pipHost = _pipHost;
+      if (pipHost != null && widget.inAppSessionId != null) {
+        _handBack();
+        pipHost.closeFromPlayer();
+        return;
+      }
       final navigator = Navigator.of(context);
       if (!navigator.canPop()) return;
       _handBack();
@@ -1084,6 +1174,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
       // softwareDecodeFor).
       options: playerInstanceOptions(defaultTargetPlatform),
     );
+    _controllerReady = true;
     // The style above is fixed with the player. What libVLC can change while
     // it plays follows the settings from here, starting now - the lift has no
     // creation option of its own - and the controller hands the look to the
@@ -1125,6 +1216,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     _memory = readDeviceMemory();
     _listenForConnectivity(network);
     _attachPip();
+    _attachInAppPip();
     unawaited(_start());
   }
 
@@ -3565,6 +3657,93 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   /// the other platforms this ships to, and it is meaningless on a television.
   bool get _pipAvailable => Platform.isAndroid && _form != PlayerFormFactor.tv;
 
+  /// Whether playback is hosted inside [InAppPipHost] and can shrink into an
+  /// in-app corner mini-player on non-TV devices.
+  bool get _miniPlayerAvailable =>
+      widget.inAppSessionId != null &&
+      _pipHost != null &&
+      _form != PlayerFormFactor.tv;
+
+  void _attachInAppPip() {
+    final sessionId = widget.inAppSessionId;
+    if (sessionId == null) return;
+    final host = InAppPipScope.maybeOf(context);
+    if (host == null) return;
+    _pipHost = host;
+    final bridge = InAppPipBridge(
+      snapshot: _miniSnapshot,
+      togglePlayPause: _togglePlayPauseForMiniPlayer,
+      handleBack: _handleBack,
+      suspendForMiniPlayer: _suspendForMiniPlayer,
+      resumeFromMiniPlayer: _resumeFromMiniPlayer,
+    );
+    _pipBridge = bridge;
+    host.registerBridge(sessionId, bridge);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _publishMiniSnapshot());
+  }
+
+  Future<void> _togglePlayPauseForMiniPlayer() async {
+    if (_disposed) return;
+    if (_controller.value.isPlaying) {
+      await _controller.pause();
+    } else {
+      await _controller.play();
+    }
+  }
+
+  void _enterMiniPlayer() {
+    final host = _pipHost;
+    if (host == null || _disposed || _inMiniPlayer) return;
+    _dismissOverlay();
+    _clearLock();
+    host.minimize();
+  }
+
+  void _suspendForMiniPlayer() {
+    if (_disposed) return;
+    _clearLock();
+    setImmersiveRoute(active: false);
+    _handBack();
+    if (mounted && !_inMiniPlayer) {
+      setState(() => _inMiniPlayer = true);
+    }
+    _publishMiniSnapshot();
+  }
+
+  void _resumeFromMiniPlayer() {
+    if (_disposed) return;
+    _handedBack = false;
+    setImmersiveRoute(active: true);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _syncOrientation(_controller.value);
+    if (mounted && _inMiniPlayer) {
+      setState(() => _inMiniPlayer = false);
+    }
+    _publishMiniSnapshot();
+  }
+
+  void _publishMiniSnapshot() {
+    if (_disposed || !_controllerReady) return;
+    final value = _controller.value;
+    final l10n = _l10n;
+    final title = l10n != null ? _chromeTitle(l10n) : widget.item.title;
+    final isLoading =
+        _stage == _Stage.resolving ||
+        (_stage == _Stage.playing && !_pictureUp);
+    final hasFailed = _stage == _Stage.failed;
+    _miniSnapshot.value = MiniPlayerSnapshot(
+      isPlaying: value.isPlaying,
+      position: value.position,
+      duration: value.duration,
+      videoSize: value.displayVideoSize ?? value.videoSize,
+      isLive: _isLive || value.isLive,
+      isLoading: isLoading,
+      hasFailed: hasFailed,
+      title: title,
+      subtitle: _chromeSubtitle(),
+    );
+  }
+
   /// Only a desktop window can change size; mobile and TV are already full
   /// screen, so the affordance is absent rather than inert.
   bool get _fullscreenAvailable =>
@@ -3795,6 +3974,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
         _torrentFileIndex != null ? null : _currentEpisode,
       ),
     );
+    _publishMiniSnapshot();
   }
 
   /// Moves off a source that plays but plays badly - failover only reacts to
@@ -4183,6 +4363,7 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   void _onPlaybackValue() {
     if (_disposed) return;
     final value = _controller.value;
+    _publishMiniSnapshot();
     _syncPlayingState(value);
     _syncOrientation(value);
     _qoeObserve(value);
@@ -4757,6 +4938,12 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     if (_locked.value && _lockedBack()) return;
     if (_dismissOverlay()) return;
     if (!fromChrome && _hideChromeForBack()) return;
+    final pipHost = _pipHost;
+    if (pipHost != null && widget.inAppSessionId != null) {
+      _handBack();
+      pipHost.closeFromPlayer();
+      return;
+    }
     final navigator = Navigator.of(context);
     // The player is normally pushed over something. If it is not - a deep link
     // straight into playback - Back leaves the app, which is what it would
@@ -5278,6 +5465,14 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     // while it tears the PiP window down, and a handler left registered closes
     // over a screen that no longer exists.
     _platform.detachPipListener();
+    final sessionId = widget.inAppSessionId;
+    final bridge = _pipBridge;
+    if (sessionId != null && bridge != null) {
+      _pipHost?.unregisterBridge(sessionId, bridge);
+    }
+    _pipBridge = null;
+    _pipHost = null;
+    _miniSnapshot.dispose();
     _handBack();
     _qoe.end(
       _stage == _Stage.failed
@@ -5389,6 +5584,194 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     _form = playerFormFactorOf(profile);
     final canRotate = playerCanRotate(profile);
     final isTv = _form == PlayerFormFactor.tv;
+    final compactPip = _inPip || _inMiniPlayer;
+
+    final primaryStack = Stack(
+      key: _primaryPlayerStackKey,
+      fit: StackFit.expand,
+      children: [
+        // The fit is the widget's, not just the engine's: on the texture
+        // path VlcPlayer draws its own FittedBox from this, and the
+        // native setFit behind it is a no-op on Windows and Linux.
+        //
+        // In the tree from the screen's first frame, so libVLC and its
+        // output are created while the route animates and the links
+        // resolve (spec 1.8): on the texture platforms VlcPlayer's own
+        // initState attaches the native player. Offstage, which keeps the
+        // element and drops only the paint, until the media is handed
+        // over, and under the diagnostic switch.
+        Offstage(
+          offstage:
+              PlayerDiagnostics.suppressVideoSurface ||
+              _stage != _Stage.playing,
+          child: VlcPlayer(
+            key: ValueKey<int>(_playerMount),
+            controller: _controller,
+            fit: _fit,
+            darwinRenderer: playerDarwinRenderer,
+            androidRenderer: playerAndroidRenderer,
+            backgroundColor: playerBackdropColor,
+          ),
+        ),
+        // Subtitle files, drawn over the picture rather than into it, so
+        // the fit never reaches them - and in PiP as well, as libVLC's
+        // were. Lifted over the controls while those are up.
+        if (_stage == _Stage.playing && !_inMiniPlayer)
+          _sideCarSubtitles(isTv: isTv),
+        // Everything before a picture: getting links, checking them,
+        // opening one - `setMedia` hands libVLC a URL and returns, so the
+        // playing stage begins with the video widget an empty surface -
+        // and the dead end when none of them played. Keyed, so the view
+        // is one element across all of it: the player is inserted
+        // beneath it as opening begins, and unkeyed it would be rebuilt
+        // there with its list back at the top.
+        if (!_inMiniPlayer &&
+            (_stage != _Stage.playing || (!_inPip && !_pictureUp)))
+          _startupView(l10n, isTv: isTv),
+        // At PiP size the frame is about a sixth of the screen: bars,
+        // scrims and gesture layers are an unreadable smear over most of
+        // it, and there is nothing there to tap them with anyway.
+        //
+        // `_ended == null` unmounts this subtree rather than fading it.
+        // The controls' play button carries `autofocus: isTv`, so
+        // leaving them mounted under the card would be two autofocus
+        // nodes in one route, and their key sink would keep taking the
+        // remote back.
+        if (_stage == _Stage.playing &&
+            !compactPip &&
+            _pictureUp &&
+            _ended == null) ...[
+          // The overlay gets its own layer so a chrome repaint never
+          // forces the embedder to recomposite the video surface beneath
+          // it.
+          RepaintBoundary(
+            child: VlcPlayerControls(
+              controller: _controller,
+              bufferedFraction: _bufferedFraction,
+              chrome: _chrome,
+              // The texture platforms honour fit through VlcPlayer's
+              // FittedBox, not through the native setFit, so the button
+              // has to reach this state to do anything there.
+              fit: _fit,
+              onFitChanged: (fit) {
+                if (mounted) setState(() => _fit = fit);
+              },
+              // Only where the OS turns the device when asked: a phone, or
+              // a tablet that has not stopped listening (see
+              // playerCanRotate).
+              onRotate: canRotate ? _flipOrientation : null,
+              rotationHeld: _platform.viewerChoseOrientation,
+              title: _chromeTitle(l10n),
+              subtitle: _chromeSubtitle(),
+              onBack: () => _handleBack(fromChrome: true),
+              // Each is null unless the thing it does is actually
+              // available, so the overlay never renders a button that
+              // would do nothing.
+              onNextEpisode: _hasNextEpisode
+                  ? () => unawaited(_advance())
+                  : null,
+              // Null on a film and on the first episode, so the bar has no
+              // previous button to render rather than a dead one.
+              onPreviousEpisode: _previousEpisode == null
+                  ? null
+                  : () => unawaited(_goToPreviousEpisode()),
+              // One panel, one callback: the controls render a button
+              // per tab in [panelTabs] and open the panel on it. The
+              // tabs come from the same helper the panel strip reads, so
+              // a button can never open a tab that does not exist.
+              onOpenPanel: (tab) => _openPanel(tab),
+              panelTabs: _panelData.value.tabs,
+              onEnterPip: _pipAvailable
+                  ? _enterPip
+                  : (_miniPlayerAvailable ? _enterMiniPlayer : null),
+              onMinimize: _miniPlayerAvailable && _pipAvailable
+                  ? _enterMiniPlayer
+                  : null,
+              onToggleFullscreen: _fullscreenAvailable
+                  ? _toggleFullscreen
+                  : null,
+              isFullscreen: _isFullscreen,
+              onToggleMultiStream: _liveExtension != null
+                  ? _toggleMultiStream
+                  : null,
+              isMultiStream: _multiStreamActive,
+              isLive: _isLive,
+              liveSegment: _liveSegment,
+              // The delay a live stream opens at, not a fallback
+              // reopen's own: that one is the distance it went back.
+              liveDelay: Duration(
+                milliseconds: PlayerDiagnostics.liveDelayMs ?? kLiveDelayMs,
+              ),
+              onLiveSeek: _seekInLiveWindow,
+              onGoLive: _goLive,
+              skipSegments: _skipSegments,
+              // Null on a film and on the last episode, where the chip
+              // keeps its plain seek to the end of the credits because
+              // there is nothing to move on to.
+              onSkipOutro: _hasNextEpisode ? _offerNextEpisodeNow : null,
+              // The skip chip and the up-next card are both bottom-right
+              // and the card is a later child of this Stack, so without
+              // this the chip stays underneath it: a tap that lands on
+              // the card, and an invisible focus stop inside the card's
+              // rectangle on a remote. `_ended` is here so the rule
+              // survives the gate above changing.
+              promptVisible: _nextEpisodeOffer != null || _ended != null,
+              // Phone and tablet only, and null - not false - anywhere
+              // else: with nothing here the controls have no padlock to
+              // render and no locked branch to reach. A remote has no
+              // accidental surface and a mouse has no pocket.
+              locked: _form.isTouch ? _locked : null,
+              torrentStatus: _torrentStatus,
+            ),
+          ),
+          // Both overlays position themselves against the chrome and sit
+          // above it, so they stay readable while the bars are down.
+          if (_showResumeHint && _initialResume != null)
+            _unlessLocked(
+              ResumeHint(
+                position: _initialResume!.position,
+                isTv: isTv,
+                onStartOver: () {
+                  _resumePosition = Duration.zero;
+                  unawaited(_controller.seekTo(Duration.zero));
+                },
+                onDismissed: () {
+                  if (mounted) setState(() => _showResumeHint = false);
+                },
+              ),
+            ),
+          if (_nextEpisodeOffer != null)
+            _unlessLocked(_nextEpisodeCard(isTv: isTv)),
+          // Anything the player has to say while a picture is actually
+          // up. A failover no longer lands here - it clears the frame
+          // flag and the startup view takes the screen instead.
+          if (_status.isNotEmpty)
+            Align(
+              alignment: Alignment.topCenter,
+              child: IgnorePointer(child: _statusPill(_status)),
+            ),
+        ],
+        // A sibling of the controls, never a child: see the gate above.
+        if (_ended case final kind?
+            when _stage == _Stage.playing && !compactPip && _pictureUp)
+          _endedCard(kind, isTv: isTv),
+      ],
+    );
+
+    final multiStreamPane = _multiStreamActive
+        ? LiveMultistreamPane(
+            key: _multiStreamPaneKey,
+            initialProviderPackageName: _liveExtension?.packageName,
+            homeCache: _liveHomeCache,
+            chrome: _chrome,
+            pausedForPip: compactPip,
+            primaryMuted: _primaryMutedByMultiStream,
+            onSetPrimaryMuted: _setPrimaryMuted,
+            isPaneFocused: _focusSecondaryPane,
+            onTogglePaneFocus: _toggleSecondaryPaneFocus,
+            onExitMultiStream: _exitMultiStream,
+          )
+        : null;
 
     return PopScope(
       // One guarded path for Back: dismiss what the screen has open, and only
@@ -5407,165 +5790,42 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
         // slot, detaching and killing the native player, so the episode
         // restarts every time the window shrinks. Hiding the chrome inside the
         // same Stack keeps the element and the engine.
-        body: Stack(
-          fit: StackFit.expand,
-          children: [
-            // The fit is the widget's, not just the engine's: on the texture
-            // path VlcPlayer draws its own FittedBox from this, and the
-            // native setFit behind it is a no-op on Windows and Linux.
-            //
-            // In the tree from the screen's first frame, so libVLC and its
-            // output are created while the route animates and the links
-            // resolve (spec 1.8): on the texture platforms VlcPlayer's own
-            // initState attaches the native player. Offstage, which keeps the
-            // element and drops only the paint, until the media is handed
-            // over, and under the diagnostic switch.
-            Offstage(
-              offstage:
-                  PlayerDiagnostics.suppressVideoSurface ||
-                  _stage != _Stage.playing,
-              child: VlcPlayer(
-                key: ValueKey<int>(_playerMount),
-                controller: _controller,
-                fit: _fit,
-                darwinRenderer: playerDarwinRenderer,
-                androidRenderer: playerAndroidRenderer,
-                backgroundColor: playerBackdropColor,
-              ),
-            ),
-            // Subtitle files, drawn over the picture rather than into it, so
-            // the fit never reaches them - and in PiP as well, as libVLC's
-            // were. Lifted over the controls while those are up.
-            if (_stage == _Stage.playing) _sideCarSubtitles(isTv: isTv),
-            // Everything before a picture: getting links, checking them,
-            // opening one - `setMedia` hands libVLC a URL and returns, so the
-            // playing stage begins with the video widget an empty surface -
-            // and the dead end when none of them played. Keyed, so the view
-            // is one element across all of it: the player is inserted
-            // beneath it as opening begins, and unkeyed it would be rebuilt
-            // there with its list back at the top.
-            if (_stage != _Stage.playing || (!_inPip && !_pictureUp))
-              _startupView(l10n, isTv: isTv),
-            // At PiP size the frame is about a sixth of the screen: bars,
-            // scrims and gesture layers are an unreadable smear over most of
-            // it, and there is nothing there to tap them with anyway.
-            //
-            // `_ended == null` unmounts this subtree rather than fading it.
-            // The controls' play button carries `autofocus: isTv`, so
-            // leaving them mounted under the card would be two autofocus
-            // nodes in one route, and their key sink would keep taking the
-            // remote back.
-            if (_stage == _Stage.playing &&
-                !_inPip &&
-                _pictureUp &&
-                _ended == null) ...[
-              // The overlay gets its own layer so a chrome repaint never
-              // forces the embedder to recomposite the video surface beneath
-              // it.
-              RepaintBoundary(
-                child: VlcPlayerControls(
-                  controller: _controller,
-                  bufferedFraction: _bufferedFraction,
-                  chrome: _chrome,
-                  // The texture platforms honour fit through VlcPlayer's
-                  // FittedBox, not through the native setFit, so the button
-                  // has to reach this state to do anything there.
-                  fit: _fit,
-                  onFitChanged: (fit) {
-                    if (mounted) setState(() => _fit = fit);
-                  },
-                  // Only where the OS turns the device when asked: a phone, or
-                  // a tablet that has not stopped listening (see
-                  // playerCanRotate).
-                  onRotate: canRotate ? _flipOrientation : null,
-                  rotationHeld: _platform.viewerChoseOrientation,
-                  title: _chromeTitle(l10n),
-                  subtitle: _chromeSubtitle(),
-                  onBack: () => _handleBack(fromChrome: true),
-                  // Each is null unless the thing it does is actually
-                  // available, so the overlay never renders a button that
-                  // would do nothing.
-                  onNextEpisode: _hasNextEpisode
-                      ? () => unawaited(_advance())
-                      : null,
-                  // Null on a film and on the first episode, so the bar has no
-                  // previous button to render rather than a dead one.
-                  onPreviousEpisode: _previousEpisode == null
-                      ? null
-                      : () => unawaited(_goToPreviousEpisode()),
-                  // One panel, one callback: the controls render a button
-                  // per tab in [panelTabs] and open the panel on it. The
-                  // tabs come from the same helper the panel strip reads, so
-                  // a button can never open a tab that does not exist.
-                  onOpenPanel: (tab) => _openPanel(tab),
-                  panelTabs: _panelData.value.tabs,
-                  onEnterPip: _pipAvailable ? _enterPip : null,
-                  onToggleFullscreen: _fullscreenAvailable
-                      ? _toggleFullscreen
-                      : null,
-                  isFullscreen: _isFullscreen,
-                  isLive: _isLive,
-                  liveSegment: _liveSegment,
-                  // The delay a live stream opens at, not a fallback
-                  // reopen's own: that one is the distance it went back.
-                  liveDelay: Duration(
-                    milliseconds:
-                        PlayerDiagnostics.liveDelayMs ?? kLiveDelayMs,
-                  ),
-                  onLiveSeek: _seekInLiveWindow,
-                  onGoLive: _goLive,
-                  skipSegments: _skipSegments,
-                  // Null on a film and on the last episode, where the chip
-                  // keeps its plain seek to the end of the credits because
-                  // there is nothing to move on to.
-                  onSkipOutro: _hasNextEpisode ? _offerNextEpisodeNow : null,
-                  // The skip chip and the up-next card are both bottom-right
-                  // and the card is a later child of this Stack, so without
-                  // this the chip stays underneath it: a tap that lands on
-                  // the card, and an invisible focus stop inside the card's
-                  // rectangle on a remote. `_ended` is here so the rule
-                  // survives the gate above changing.
-                  promptVisible: _nextEpisodeOffer != null || _ended != null,
-                  // Phone and tablet only, and null - not false - anywhere
-                  // else: with nothing here the controls have no padlock to
-                  // render and no locked branch to reach. A remote has no
-                  // accidental surface and a mouse has no pocket.
-                  locked: _form.isTouch ? _locked : null,
-                  torrentStatus: _torrentStatus,
-                ),
-              ),
-              // Both overlays position themselves against the chrome and sit
-              // above it, so they stay readable while the bars are down.
-              if (_showResumeHint && _initialResume != null)
-                _unlessLocked(
-                  ResumeHint(
-                    position: _initialResume!.position,
-                    isTv: isTv,
-                    onStartOver: () {
-                      _resumePosition = Duration.zero;
-                      unawaited(_controller.seekTo(Duration.zero));
-                    },
-                    onDismissed: () {
-                      if (mounted) setState(() => _showResumeHint = false);
-                    },
-                  ),
-                ),
-              if (_nextEpisodeOffer != null)
-                _unlessLocked(_nextEpisodeCard(isTv: isTv)),
-              // Anything the player has to say while a picture is actually
-              // up. A failover no longer lands here - it clears the frame
-              // flag and the startup view takes the screen instead.
-              if (_status.isNotEmpty)
-                Align(
-                  alignment: Alignment.topCenter,
-                  child: IgnorePointer(child: _statusPill(_status)),
-                ),
-            ],
-            // A sibling of the controls, never a child: see the gate above.
-            if (_ended case final kind?
-                when _stage == _Stage.playing && !_inPip && _pictureUp)
-              _endedCard(kind, isTv: isTv),
-          ],
+        body: LayoutBuilder(
+          builder: (context, constraints) {
+            final split =
+                _multiStreamActive && !compactPip && !_focusSecondaryPane;
+            final halfWidth = constraints.maxWidth / 2;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                if (_multiStreamActive && _focusSecondaryPane && !compactPip)
+                  Offstage(offstage: true, child: primaryStack)
+                else if (split)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: halfWidth,
+                    child: primaryStack,
+                  )
+                else
+                  Positioned.fill(child: primaryStack),
+                if (multiStreamPane != null)
+                  if (compactPip)
+                    Offstage(offstage: true, child: multiStreamPane)
+                  else if (_focusSecondaryPane)
+                    Positioned.fill(child: multiStreamPane)
+                  else
+                    Positioned(
+                      left: halfWidth,
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: multiStreamPane,
+                    ),
+              ],
+            );
+          },
         ),
       ),
     );

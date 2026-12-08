@@ -57,6 +57,7 @@ import 'core/widgets/m3_toast_overlay.dart';
 import 'features/settings/presentation/general_settings_provider.dart';
 import 'features/settings/presentation/full_screen_mode_provider.dart';
 import 'shared/focus/android_text_editing.dart';
+import 'features/player/presentation/vlc/in_app_pip_host.dart';
 import 'features/player/presentation/player_platform_service.dart'
     show immersiveRouteActive;
 
@@ -109,7 +110,7 @@ void main() async {
       center: true,
       backgroundColor: Colors.black, // Solid black prevents transparency during fullscreen transition
       skipTaskbar: false,
-      titleBarStyle: Platform.isMacOS
+      titleBarStyle: (Platform.isMacOS || Platform.isWindows)
           ? TitleBarStyle.normal
           : TitleBarStyle.hidden,
     );
@@ -566,8 +567,9 @@ class _MyAppState extends ConsumerState<MyApp> {
 
             if (!kIsWeb &&
                 (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
-              final isMac = Platform.isMacOS;
-              if (!isMac) {
+              final hasNativeTitleBar =
+                  Platform.isMacOS || Platform.isWindows;
+              if (!hasNativeTitleBar) {
                 result = Stack(
                   clipBehavior: Clip.none,
                   children: [
@@ -587,6 +589,7 @@ class _MyAppState extends ConsumerState<MyApp> {
             // router to know it, so they sit together here - inside
             // `MaterialApp.router`'s builder, i.e. around the Navigator that
             // builds the player route.
+            result = InAppPipHost(router: appRouter, child: result);
             result = UpdatePromptHost(child: M3ToastOverlay(child: result));
 
             // Outermost, so every focus indicator in the app - the browsing
